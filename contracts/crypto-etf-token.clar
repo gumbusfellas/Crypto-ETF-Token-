@@ -12,6 +12,9 @@
 (define-constant err-basket-empty (err u108))
 (define-constant err-invalid-ratio (err u109))
 (define-constant err-calculation-overflow (err u110))
+(define-constant err-no-yield-available (err u111))
+(define-constant err-yield-already-claimed (err u112))
+(define-constant err-invalid-yield-amount (err u113))
 
 (define-map basket-tokens 
   { token-id: uint } 
@@ -25,11 +28,31 @@
   { user: principal, token-id: uint } 
   { amount: uint })
 
+(define-map yield-pools
+  { pool-id: uint }
+  {
+    total-yield: uint,
+    yield-per-token: uint,
+    last-update-block: uint,
+    active: bool
+  })
+
+(define-map user-yield-claims
+  { user: principal, pool-id: uint }
+  {
+    claimed-amount: uint,
+    last-claim-block: uint,
+    yield-debt: uint
+  })
+
 (define-data-var basket-count uint u0)
 (define-data-var total-weight uint u0)
 (define-data-var management-fee uint u50)
 (define-data-var min-mint-amount uint u1000000)
 (define-data-var contract-active bool true)
+(define-data-var yield-pool-count uint u0)
+(define-data-var total-distributed-yield uint u0)
+(define-data-var yield-distribution-rate uint u100)
 
 (define-read-only (get-name)
   (ok "Crypto ETF Token"))
@@ -284,3 +307,129 @@
     (if (validate-token-at-index u7) (get-user-deposit contract-owner u7) u0)
     (if (validate-token-at-index u8) (get-user-deposit contract-owner u8) u0)
     (if (validate-token-at-index u9) (get-user-deposit contract-owner u9) u0)))
+
+(define-public (create-yield-pool (initial-yield uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (> initial-yield u0) err-invalid-yield-amount)
+    (let ((pool-id (var-get yield-pool-count))
+          (total-supply (ft-get-supply crypto-etf-token)))
+      (map-set yield-pools
+        { pool-id: pool-id }
+        {
+          total-yield: initial-yield,
+          yield-per-token: (if (> total-supply u0) (/ initial-yield total-supply) u0),
+          last-update-block: stacks-block-height,
+          active: true
+        })
+      (var-set yield-pool-count (+ pool-id u1))
+      (var-set total-distributed-yield (+ (var-get total-distributed-yield) initial-yield))
+      (ok pool-id))))
+
+(define-public (distribute-yield (pool-id uint) (yield-amount uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (> yield-amount u0) err-invalid-yield-amount)
+    (let ((pool-info (unwrap! (map-get? yield-pools { pool-id: pool-id }) err-invalid-token))
+          (total-supply (ft-get-supply crypto-etf-token)))
+      (asserts! (get active pool-info) err-invalid-token)
+      (asserts! (> total-supply u0) err-invalid-amount)
+      (let ((new-yield-per-token (/ yield-amount total-supply))
+            (updated-total-yield (+ (get total-yield pool-info) yield-amount)))
+        (map-set yield-pools
+          { pool-id: pool-id }
+          (merge pool-info {
+            total-yield: updated-total-yield,
+            yield-per-token: (+ (get yield-per-token pool-info) new-yield-per-token),
+            last-update-block: stacks-block-height
+          }))
+        (var-set total-distributed-yield (+ (var-get total-distributed-yield) yield-amount))
+        (ok yield-amount)))))
+
+(define-public (claim-yield (pool-id uint))
+  (begin
+    (let ((pool-info (unwrap! (map-get? yield-pools { pool-id: pool-id }) err-invalid-token))
+          (user-balance (ft-get-balance crypto-etf-token tx-sender))
+          (user-claim-info (default-to 
+            { claimed-amount: u0, last-claim-block: u0, yield-debt: u0 }
+            (map-get? user-yield-claims { user: tx-sender, pool-id: pool-id }))))
+      (asserts! (get active pool-info) err-invalid-token)
+      (asserts! (> user-balance u0) err-insufficient-balance)
+      (let ((total-yield-entitled (/ (* user-balance (get yield-per-token pool-info)) u1000000))
+            (already-claimed (get claimed-amount user-claim-info))
+            (claimable-yield (if (> total-yield-entitled already-claimed) 
+                               (- total-yield-entitled already-claimed) 
+                               u0)))
+        (asserts! (> claimable-yield u0) err-no-yield-available)
+        (map-set user-yield-claims
+          { user: tx-sender, pool-id: pool-id }
+          {
+            claimed-amount: (+ already-claimed claimable-yield),
+            last-claim-block: stacks-block-height,
+            yield-debt: total-yield-entitled
+          })
+        (ok claimable-yield)))))
+
+(define-read-only (get-yield-pool (pool-id uint))
+  (map-get? yield-pools { pool-id: pool-id }))
+
+(define-read-only (get-user-yield-info (user principal) (pool-id uint))
+  (map-get? user-yield-claims { user: user, pool-id: pool-id }))
+
+(define-read-only (calculate-claimable-yield (user principal) (pool-id uint))
+  (let ((pool-info (map-get? yield-pools { pool-id: pool-id }))
+        (user-balance (ft-get-balance crypto-etf-token user))
+        (user-claim-info (map-get? user-yield-claims { user: user, pool-id: pool-id })))
+    (if (and (is-some pool-info) (get active (unwrap-panic pool-info)))
+        (let ((total-yield-entitled (/ (* user-balance (get yield-per-token (unwrap-panic pool-info))) u1000000))
+              (already-claimed (if (is-some user-claim-info) 
+                                 (get claimed-amount (unwrap-panic user-claim-info)) 
+                                 u0)))
+          (if (> total-yield-entitled already-claimed) 
+              (- total-yield-entitled already-claimed) 
+              u0))
+        u0)))
+
+(define-read-only (get-yield-pool-count)
+  (ok (var-get yield-pool-count)))
+
+(define-read-only (get-total-distributed-yield)
+  (ok (var-get total-distributed-yield)))
+
+(define-read-only (get-yield-distribution-rate)
+  (ok (var-get yield-distribution-rate)))
+
+(define-public (set-yield-distribution-rate (new-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= new-rate u1000) err-invalid-amount)
+    (var-set yield-distribution-rate new-rate)
+    (ok true)))
+
+(define-public (deactivate-yield-pool (pool-id uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (let ((pool-info (unwrap! (map-get? yield-pools { pool-id: pool-id }) err-invalid-token)))
+      (map-set yield-pools
+        { pool-id: pool-id }
+        (merge pool-info { active: false }))
+      (ok true))))
+
+(define-read-only (get-all-yield-pools)
+  (list
+    (map-get? yield-pools { pool-id: u0 })
+    (map-get? yield-pools { pool-id: u1 })
+    (map-get? yield-pools { pool-id: u2 })
+    (map-get? yield-pools { pool-id: u3 })
+    (map-get? yield-pools { pool-id: u4 })))
+
+(define-read-only (get-user-total-claimable-yield (user principal))
+  (+
+    (calculate-claimable-yield user u0)
+    (calculate-claimable-yield user u1)
+    (calculate-claimable-yield user u2)
+    (calculate-claimable-yield user u3)
+    (calculate-claimable-yield user u4)))
+
+(define-public (claim-yield-from-pool (pool-id uint))
+  (claim-yield pool-id))
