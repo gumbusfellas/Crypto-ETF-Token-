@@ -15,6 +15,10 @@
 (define-constant err-no-yield-available (err u111))
 (define-constant err-yield-already-claimed (err u112))
 (define-constant err-invalid-yield-amount (err u113))
+(define-constant err-insufficient-stake (err u114))
+(define-constant err-stake-locked (err u115))
+(define-constant err-invalid-stake-duration (err u116))
+(define-constant err-stake-not-found (err u117))
 
 (define-map basket-tokens 
   { token-id: uint } 
@@ -45,6 +49,26 @@
     yield-debt: uint
   })
 
+(define-map staking-tiers
+  { tier-id: uint }
+  {
+    duration-blocks: uint,
+    reward-multiplier: uint,
+    penalty-rate: uint,
+    active: bool
+  })
+
+(define-map user-stakes
+  { user: principal, stake-id: uint }
+  {
+    amount: uint,
+    tier-id: uint,
+    start-block: uint,
+    end-block: uint,
+    claimed-rewards: uint,
+    active: bool
+  })
+
 (define-data-var basket-count uint u0)
 (define-data-var total-weight uint u0)
 (define-data-var management-fee uint u50)
@@ -53,6 +77,10 @@
 (define-data-var yield-pool-count uint u0)
 (define-data-var total-distributed-yield uint u0)
 (define-data-var yield-distribution-rate uint u100)
+(define-data-var staking-tier-count uint u0)
+(define-data-var total-staked-amount uint u0)
+(define-data-var user-stake-counter uint u0)
+(define-data-var base-staking-reward-rate uint u200)
 
 (define-read-only (get-name)
   (ok "Crypto ETF Token"))
@@ -433,3 +461,148 @@
 
 (define-public (claim-yield-from-pool (pool-id uint))
   (claim-yield pool-id))
+
+(define-public (create-staking-tier (duration-blocks uint) (reward-multiplier uint) (penalty-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (> duration-blocks u0) err-invalid-stake-duration)
+    (asserts! (> reward-multiplier u0) err-invalid-amount)
+    (asserts! (<= penalty-rate u5000) err-invalid-amount)
+    (let ((tier-id (var-get staking-tier-count)))
+      (map-set staking-tiers
+        { tier-id: tier-id }
+        {
+          duration-blocks: duration-blocks,
+          reward-multiplier: reward-multiplier,
+          penalty-rate: penalty-rate,
+          active: true
+        })
+      (var-set staking-tier-count (+ tier-id u1))
+      (ok tier-id))))
+
+(define-public (stake-tokens (amount uint) (tier-id uint))
+  (begin
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (>= (ft-get-balance crypto-etf-token tx-sender) amount) err-insufficient-balance)
+    (let ((tier-info (unwrap! (map-get? staking-tiers { tier-id: tier-id }) err-invalid-stake-duration))
+          (stake-id (var-get user-stake-counter)))
+      (asserts! (get active tier-info) err-invalid-stake-duration)
+      (let ((end-block (+ stacks-block-height (get duration-blocks tier-info))))
+        (try! (ft-transfer? crypto-etf-token amount tx-sender (as-contract tx-sender)))
+        (map-set user-stakes
+          { user: tx-sender, stake-id: stake-id }
+          {
+            amount: amount,
+            tier-id: tier-id,
+            start-block: stacks-block-height,
+            end-block: end-block,
+            claimed-rewards: u0,
+            active: true
+          })
+        (var-set user-stake-counter (+ stake-id u1))
+        (var-set total-staked-amount (+ (var-get total-staked-amount) amount))
+        (ok stake-id)))))
+
+(define-public (unstake-tokens (stake-id uint))
+  (begin
+    (let ((stake-info (unwrap! (map-get? user-stakes { user: tx-sender, stake-id: stake-id }) err-stake-not-found)))
+      (asserts! (get active stake-info) err-stake-not-found)
+      (let ((tier-info (unwrap-panic (map-get? staking-tiers { tier-id: (get tier-id stake-info) })))
+            (is-matured (>= stacks-block-height (get end-block stake-info)))
+            (stake-amount (get amount stake-info)))
+        (let ((final-amount 
+                (if is-matured
+                    stake-amount
+                    (- stake-amount (/ (* stake-amount (get penalty-rate tier-info)) u10000)))))
+          (map-set user-stakes
+            { user: tx-sender, stake-id: stake-id }
+            (merge stake-info { active: false }))
+          (var-set total-staked-amount (- (var-get total-staked-amount) stake-amount))
+          (try! (as-contract (ft-transfer? crypto-etf-token final-amount tx-sender tx-sender)))
+          (ok final-amount))))))
+
+(define-public (claim-staking-rewards (stake-id uint))
+  (begin
+    (let ((stake-info (unwrap! (map-get? user-stakes { user: tx-sender, stake-id: stake-id }) err-stake-not-found)))
+      (asserts! (get active stake-info) err-stake-not-found)
+      (let ((tier-info (unwrap-panic (map-get? staking-tiers { tier-id: (get tier-id stake-info) })))
+            (blocks-staked (- stacks-block-height (get start-block stake-info)))
+            (reward-amount (calculate-staking-reward stake-info tier-info blocks-staked)))
+        (asserts! (> reward-amount (get claimed-rewards stake-info)) err-no-yield-available)
+        (let ((claimable-reward (- reward-amount (get claimed-rewards stake-info))))
+          (map-set user-stakes
+            { user: tx-sender, stake-id: stake-id }
+            (merge stake-info { claimed-rewards: reward-amount }))
+          (try! (ft-mint? crypto-etf-token claimable-reward tx-sender))
+          (ok claimable-reward))))))
+
+(define-private (calculate-staking-reward (stake-info (tuple (amount uint) (tier-id uint) (start-block uint) (end-block uint) (claimed-rewards uint) (active bool))) (tier-info (tuple (duration-blocks uint) (reward-multiplier uint) (penalty-rate uint) (active bool))) (blocks-staked uint))
+  (let ((base-reward (/ (* (get amount stake-info) (var-get base-staking-reward-rate) blocks-staked) u1000000))
+        (multiplied-reward (/ (* base-reward (get reward-multiplier tier-info)) u10000)))
+    multiplied-reward))
+
+(define-read-only (get-staking-tier (tier-id uint))
+  (map-get? staking-tiers { tier-id: tier-id }))
+
+(define-read-only (get-user-stake (user principal) (stake-id uint))
+  (map-get? user-stakes { user: user, stake-id: stake-id }))
+
+(define-read-only (calculate-claimable-staking-reward (user principal) (stake-id uint))
+  (let ((stake-info (map-get? user-stakes { user: user, stake-id: stake-id })))
+    (if (is-some stake-info)
+        (let ((stake-data (unwrap-panic stake-info))
+              (tier-info (unwrap-panic (map-get? staking-tiers { tier-id: (get tier-id stake-data) })))
+              (blocks-staked (- stacks-block-height (get start-block stake-data))))
+          (if (get active stake-data)
+              (let ((total-reward (calculate-staking-reward stake-data tier-info blocks-staked)))
+                (if (> total-reward (get claimed-rewards stake-data))
+                    (- total-reward (get claimed-rewards stake-data))
+                    u0))
+              u0))
+        u0)))
+
+(define-read-only (get-staking-tier-count)
+  (ok (var-get staking-tier-count)))
+
+(define-read-only (get-total-staked-amount)
+  (ok (var-get total-staked-amount)))
+
+(define-read-only (get-user-stake-counter)
+  (ok (var-get user-stake-counter)))
+
+(define-read-only (get-base-staking-reward-rate)
+  (ok (var-get base-staking-reward-rate)))
+
+(define-public (set-base-staking-reward-rate (new-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= new-rate u1000) err-invalid-amount)
+    (var-set base-staking-reward-rate new-rate)
+    (ok true)))
+
+(define-public (deactivate-staking-tier (tier-id uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (let ((tier-info (unwrap! (map-get? staking-tiers { tier-id: tier-id }) err-invalid-stake-duration)))
+      (map-set staking-tiers
+        { tier-id: tier-id }
+        (merge tier-info { active: false }))
+      (ok true))))
+
+(define-read-only (get-all-staking-tiers)
+  (list
+    (map-get? staking-tiers { tier-id: u0 })
+    (map-get? staking-tiers { tier-id: u1 })
+    (map-get? staking-tiers { tier-id: u2 })
+    (map-get? staking-tiers { tier-id: u3 })
+    (map-get? staking-tiers { tier-id: u4 })))
+
+(define-read-only (get-user-staking-summary (user principal))
+  {
+    total-stakes: (var-get user-stake-counter),
+    stake-0: (map-get? user-stakes { user: user, stake-id: u0 }),
+    stake-1: (map-get? user-stakes { user: user, stake-id: u1 }),
+    stake-2: (map-get? user-stakes { user: user, stake-id: u2 }),
+    stake-3: (map-get? user-stakes { user: user, stake-id: u3 }),
+    stake-4: (map-get? user-stakes { user: user, stake-id: u4 })
+  })
