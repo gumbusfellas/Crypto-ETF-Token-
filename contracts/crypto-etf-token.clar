@@ -19,6 +19,9 @@
 (define-constant err-stake-locked (err u115))
 (define-constant err-invalid-stake-duration (err u116))
 (define-constant err-stake-not-found (err u117))
+(define-constant err-rebalance-not-needed (err u118))
+(define-constant err-invalid-rebalance-threshold (err u119))
+(define-constant err-rebalance-in-progress (err u120))
 
 (define-map basket-tokens 
   { token-id: uint } 
@@ -69,6 +72,24 @@
     active: bool
   })
 
+(define-map rebalance-history
+  { rebalance-id: uint }
+  {
+    block-height: uint,
+    total-value: uint,
+    drift-percentage: uint,
+    tokens-adjusted: uint,
+    executor: principal
+  })
+
+(define-map target-weights
+  { token-id: uint }
+  {
+    target-weight: uint,
+    current-weight: uint,
+    last-rebalance-block: uint
+  })
+
 (define-data-var basket-count uint u0)
 (define-data-var total-weight uint u0)
 (define-data-var management-fee uint u50)
@@ -81,6 +102,10 @@
 (define-data-var total-staked-amount uint u0)
 (define-data-var user-stake-counter uint u0)
 (define-data-var base-staking-reward-rate uint u200)
+(define-data-var rebalance-threshold uint u500)
+(define-data-var rebalance-count uint u0)
+(define-data-var last-rebalance-block uint u0)
+(define-data-var min-rebalance-interval uint u1440)
 
 (define-read-only (get-name)
   (ok "Crypto ETF Token"))
@@ -606,3 +631,190 @@
     stake-3: (map-get? user-stakes { user: user, stake-id: u3 }),
     stake-4: (map-get? user-stakes { user: user, stake-id: u4 })
   })
+
+(define-public (set-target-weight (token-id uint) (target-weight uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (let ((token-info (unwrap! (map-get? basket-tokens { token-id: token-id }) err-invalid-token)))
+      (asserts! (get active token-info) err-invalid-token)
+      (asserts! (> target-weight u0) err-invalid-ratio)
+      (map-set target-weights
+        { token-id: token-id }
+        {
+          target-weight: target-weight,
+          current-weight: (get weight token-info),
+          last-rebalance-block: stacks-block-height
+        })
+      (ok true))))
+
+(define-public (update-basket-weight (token-id uint) (new-weight uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (let ((token-info (unwrap! (map-get? basket-tokens { token-id: token-id }) err-invalid-token))
+          (old-weight (get weight token-info)))
+      (asserts! (get active token-info) err-invalid-token)
+      (asserts! (> new-weight u0) err-invalid-ratio)
+      (map-set basket-tokens
+        { token-id: token-id }
+        (merge token-info { weight: new-weight }))
+      (var-set total-weight (+ (- (var-get total-weight) old-weight) new-weight))
+      (ok true))))
+
+(define-public (execute-rebalance)
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (>= (- stacks-block-height (var-get last-rebalance-block)) (var-get min-rebalance-interval)) err-rebalance-in-progress)
+    (let ((drift (calculate-portfolio-drift))
+          (rebalance-id (var-get rebalance-count))
+          (adjust-result (perform-rebalance-adjustments)))
+      (asserts! (>= drift (var-get rebalance-threshold)) err-rebalance-not-needed)
+      (map-set rebalance-history
+        { rebalance-id: rebalance-id }
+        {
+          block-height: stacks-block-height,
+          total-value: (ft-get-supply crypto-etf-token),
+          drift-percentage: drift,
+          tokens-adjusted: (var-get basket-count),
+          executor: tx-sender
+        })
+      (var-set rebalance-count (+ rebalance-id u1))
+      (var-set last-rebalance-block stacks-block-height)
+      (ok rebalance-id))))
+
+(define-public (perform-rebalance-adjustments)
+  (let ((result-0 (update-weight-for-token u0))
+        (result-1 (update-weight-for-token u1))
+        (result-2 (update-weight-for-token u2))
+        (result-3 (update-weight-for-token u3))
+        (result-4 (update-weight-for-token u4))
+        (result-5 (update-weight-for-token u5))
+        (result-6 (update-weight-for-token u6))
+        (result-7 (update-weight-for-token u7))
+        (result-8 (update-weight-for-token u8))
+        (result-9 (update-weight-for-token u9)))
+    (ok true)))
+
+(define-private (update-weight-for-token (token-id uint))
+  (let ((target-info (map-get? target-weights { token-id: token-id }))
+        (token-info (map-get? basket-tokens { token-id: token-id })))
+    (if (and (is-some target-info) (is-some token-info))
+        (let ((target-data (unwrap-panic target-info))
+              (token-data (unwrap-panic token-info)))
+          (if (get active token-data)
+              (let ((new-weight (get target-weight target-data))
+                    (old-weight (get weight token-data)))
+                (if (not (is-eq new-weight old-weight))
+                    (begin
+                      (map-set basket-tokens
+                        { token-id: token-id }
+                        (merge token-data { weight: new-weight }))
+                      (map-set target-weights
+                        { token-id: token-id }
+                        (merge target-data { 
+                          current-weight: new-weight,
+                          last-rebalance-block: stacks-block-height 
+                        }))
+                      (var-set total-weight (+ (- (var-get total-weight) old-weight) new-weight))
+                      true)
+                    true))
+              true))
+        true)))
+
+(define-read-only (calculate-portfolio-drift)
+  (+ 
+    (calculate-single-token-drift u0)
+    (calculate-single-token-drift u1)
+    (calculate-single-token-drift u2)
+    (calculate-single-token-drift u3)
+    (calculate-single-token-drift u4)
+    (calculate-single-token-drift u5)
+    (calculate-single-token-drift u6)
+    (calculate-single-token-drift u7)
+    (calculate-single-token-drift u8)
+    (calculate-single-token-drift u9)))
+
+(define-private (calculate-single-token-drift (token-id uint))
+  (let ((target-info (map-get? target-weights { token-id: token-id }))
+        (token-info (map-get? basket-tokens { token-id: token-id })))
+    (if (and (is-some target-info) (is-some token-info))
+        (let ((target-data (unwrap-panic target-info))
+              (token-data (unwrap-panic token-info)))
+          (if (get active token-data)
+              (let ((target (get target-weight target-data))
+                    (current (get weight token-data)))
+                (if (> current target)
+                    (/ (* (- current target) u10000) target)
+                    (if (> target current)
+                        (/ (* (- target current) u10000) target)
+                        u0)))
+              u0))
+        u0)))
+
+(define-read-only (check-rebalance-needed)
+  (>= (calculate-portfolio-drift) (var-get rebalance-threshold)))
+
+(define-read-only (get-rebalance-history (rebalance-id uint))
+  (map-get? rebalance-history { rebalance-id: rebalance-id }))
+
+(define-read-only (get-target-weight (token-id uint))
+  (map-get? target-weights { token-id: token-id }))
+
+(define-read-only (get-rebalance-threshold)
+  (ok (var-get rebalance-threshold)))
+
+(define-read-only (get-rebalance-count)
+  (ok (var-get rebalance-count)))
+
+(define-read-only (get-last-rebalance-block)
+  (ok (var-get last-rebalance-block)))
+
+(define-read-only (get-min-rebalance-interval)
+  (ok (var-get min-rebalance-interval)))
+
+(define-public (set-rebalance-threshold (new-threshold uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (and (>= new-threshold u100) (<= new-threshold u5000)) err-invalid-rebalance-threshold)
+    (var-set rebalance-threshold new-threshold)
+    (ok true)))
+
+(define-public (set-min-rebalance-interval (new-interval uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (>= new-interval u144) err-invalid-amount)
+    (var-set min-rebalance-interval new-interval)
+    (ok true)))
+
+(define-read-only (get-portfolio-status)
+  {
+    current-drift: (calculate-portfolio-drift),
+    rebalance-needed: (check-rebalance-needed),
+    threshold: (var-get rebalance-threshold),
+    last-rebalance: (var-get last-rebalance-block),
+    total-rebalances: (var-get rebalance-count),
+    blocks-until-next: (if (>= stacks-block-height (+ (var-get last-rebalance-block) (var-get min-rebalance-interval)))
+                          u0
+                          (- (+ (var-get last-rebalance-block) (var-get min-rebalance-interval)) stacks-block-height))
+  })
+
+(define-read-only (get-all-target-weights)
+  (list
+    (map-get? target-weights { token-id: u0 })
+    (map-get? target-weights { token-id: u1 })
+    (map-get? target-weights { token-id: u2 })
+    (map-get? target-weights { token-id: u3 })
+    (map-get? target-weights { token-id: u4 })
+    (map-get? target-weights { token-id: u5 })
+    (map-get? target-weights { token-id: u6 })
+    (map-get? target-weights { token-id: u7 })
+    (map-get? target-weights { token-id: u8 })
+    (map-get? target-weights { token-id: u9 })))
+
+(define-read-only (get-recent-rebalance-history)
+  (let ((count (var-get rebalance-count)))
+    (list
+      (if (> count u0) (map-get? rebalance-history { rebalance-id: (- count u1) }) none)
+      (if (> count u1) (map-get? rebalance-history { rebalance-id: (- count u2) }) none)
+      (if (> count u2) (map-get? rebalance-history { rebalance-id: (- count u3) }) none)
+      (if (> count u3) (map-get? rebalance-history { rebalance-id: (- count u4) }) none)
+      (if (> count u4) (map-get? rebalance-history { rebalance-id: (- count u5) }) none))))
