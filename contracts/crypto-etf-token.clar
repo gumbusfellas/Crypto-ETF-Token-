@@ -22,6 +22,7 @@
 (define-constant err-rebalance-not-needed (err u118))
 (define-constant err-invalid-rebalance-threshold (err u119))
 (define-constant err-rebalance-in-progress (err u120))
+(define-constant err-insufficient-allowance (err u121))
 
 (define-map basket-tokens 
   { token-id: uint } 
@@ -33,6 +34,10 @@
 
 (define-map user-deposits 
   { user: principal, token-id: uint } 
+  { amount: uint })
+
+(define-map allowances
+  { owner: principal, spender: principal }
   { amount: uint })
 
 (define-map yield-pools
@@ -269,6 +274,25 @@
     (asserts! (or (is-eq tx-sender sender) (is-eq contract-caller sender)) err-not-token-owner)
     (asserts! (var-get contract-active) err-transfer-failed)
     (ft-transfer? crypto-etf-token amount sender recipient)))
+
+(define-read-only (get-allowance (owner principal) (spender principal))
+  (default-to u0 (get amount (map-get? allowances { owner: owner, spender: spender }))))
+
+(define-public (approve (spender principal) (amount uint))
+  (begin
+    (map-set allowances { owner: tx-sender, spender: spender } { amount: amount })
+    (ok true)))
+
+(define-public (transfer-from (amount uint) (owner principal) (recipient principal))
+  (begin
+    (asserts! (var-get contract-active) err-transfer-failed)
+    (asserts! (> amount u0) err-invalid-amount)
+    (let ((current-allowance (default-to u0 (get amount (map-get? allowances { owner: owner, spender: tx-sender }))))
+          (owner-balance (ft-get-balance crypto-etf-token owner)))
+      (asserts! (>= current-allowance amount) err-insufficient-allowance)
+      (asserts! (>= owner-balance amount) err-insufficient-balance)
+      (map-set allowances { owner: owner, spender: tx-sender } { amount: (- current-allowance amount) })
+      (ft-transfer? crypto-etf-token amount owner recipient))))
 
 (define-public (set-management-fee (new-fee uint))
   (begin
